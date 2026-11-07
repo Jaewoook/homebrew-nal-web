@@ -116,11 +116,21 @@ describe('Formula Ruby Parser', () => {
     expect(formula.version).toBe('2026-10-20');
   });
 
-  it('extracts version from go and llvm src archive formats', () => {
+  it('extracts version from go and llvm src archive formats and ignores resource block versions', () => {
     const goRb = `
       class Go < Formula
         desc "Open source programming language"
         url "https://go.dev/dl/go1.27.2.src.tar.gz"
+
+        resource "gobootstrap" do
+          checksums = { "darwin-arm64" => "abc" }
+          version "1.24.13"
+          on_arm do
+            on_macos do
+              url "https://go.dev/dl/go#{version}.darwin-arm64.tar.gz"
+            end
+          end
+        end
       end
     `;
     expect(parseFormulaRuby('go', goRb).version).toBe('1.27.2');

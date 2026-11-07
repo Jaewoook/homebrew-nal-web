@@ -1,8 +1,38 @@
 import { Formula } from '@/types/formula';
 
+function stripNestedBlocks(content: string, blockKeywords: string[]): string {
+  const lines = content.split('\n');
+  const result: string[] = [];
+  let skipping = false;
+  let depth = 0;
+
+  for (const line of lines) {
+    if (!skipping) {
+      const isBlockStart = blockKeywords.some(
+        (kw) => new RegExp(`^\\s*${kw}\\b`).test(line) && line.includes('do')
+      );
+      if (isBlockStart) {
+        skipping = true;
+        depth = (line.match(/\bdo\b/g) || []).length;
+        continue;
+      }
+      result.push(line);
+    } else {
+      const doMatches = (line.match(/\bdo\b/g) || []).length;
+      const endMatches = (line.match(/\bend\b/g) || []).length;
+      depth += doMatches - endMatches;
+      if (depth <= 0) {
+        skipping = false;
+        depth = 0;
+      }
+    }
+  }
+  return result.join('\n');
+}
+
 export function parseFormulaRuby(name: string, content: string): Formula {
-  // 1. Remove fails_with blocks so compiler versions (e.g. version "11") are ignored
-  const cleanContent = content.replace(/fails_with\s+:[a-zA-Z0-9_]+\s+do[\s\S]*?end/g, '');
+  // Strip nested sub-blocks (fails_with, resource, livecheck, test) so helper/bootstrap versions don't hijack formula version
+  const cleanContent = stripNestedBlocks(content, ['fails_with', 'resource', 'livecheck', 'test']);
 
   const descMatch = cleanContent.match(/desc\s+["'](.*?)["']/);
   const homepageMatch = cleanContent.match(/homepage\s+["'](.*?)["']/);
@@ -12,7 +42,7 @@ export function parseFormulaRuby(name: string, content: string): Formula {
   const revisionMatch = cleanContent.match(/^\s*revision\s+([0-9]+)/m);
   const revision = revisionMatch ? parseInt(revisionMatch[1], 10) : undefined;
 
-  // Explicit version (anchored to prevent matching in nested helper blocks)
+  // Explicit version (anchored to line start with indentation)
   const explicitVersionMatch = cleanContent.match(/^\s*version\s+["'](.*?)["']/m);
   let version = explicitVersionMatch ? explicitVersionMatch[1] : '';
 
