@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Select affected files and run homebrew-nal-web's offline shell, YAML, and Yarn checks."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+APP_DIRS = {"src", "tests", "public"}
+APP_ROOT_FILES = {
+    ".dockerignore",
+    ".tool-versions",
+    "Dockerfile",
+    "docker-compose.yml",
+    "next-env.d.ts",
+    "next.config.ts",
+    "package.json",
+    "postcss.config.mjs",
+    "tailwind.config.ts",
+    "tsconfig.json",
+    "vitest.config.ts",
+    "yarn.lock",
+}
+SHELL_SUFFIXES = {".sh": "sh", ".bash": "bash", ".ksh": "ksh", ".zsh": "zsh"}
+EXTENSIONLESS_SHELL_FILES = {
+    ".husky/commit-msg",
+    ".husky/pre-commit",
+    "scripts/agent-hooks/antigravity-pretooluse",
+    "scripts/agent-hooks/codex-pretooluse",
+}
+SHELLCHECK_DIALECTS = {"sh", "bash", "dash", "ksh"}
+PRIVATE_NAMES = {
+    "backup",
+    "config.yml",
+    "config.yaml",
+}
+PRIVATE_PATTERN = re.compile(r"(^|[._-])(?:secrets?|credentials?|tokens?|passwords?)([._-]|$)", re.I)
+# Committed, non-secret fixtures and examples may use an .env-style name.
+ENV_SAFE_NAMES = {".env.test", "env.test", ".env.example", "env.example"}
+
+# Offline component checks. Each package runs its own declared check scripts
+# with the toolchain it pins.
+PACKAGES = {
+    "app": {
+        "kind": "yarn",
+        "dir": ".",
+        "scripts": ["test", "build"],
+    },
+}
+
+PASSED = 0
+FAILED = 1
+BLOCKED = 2
+LABELS = {PASSED: "PASSED", FAILED: "FAILED", BLOCKED: "BLOCKED"}
+
+
+def git(root, *args):
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True)
+    if result.returncode:
+        raise ValueError(os.fsdecode(result.stderr).strip() or f"git {args[0]} failed")
+    return os.fsdecode(result.stdout)
+
+
+def git_paths(root, *args):
+    return {Path(name) for name in git(root, *args).split("\0") if name}
+
+
+def repo_paths(root):
+    return git_paths(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+
+
+def changed_paths(root, base):
+    diff = ("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv")
+    paths = git_paths(root, *diff, "--cached", "--")
+    paths |= git_paths(root, *diff, "--")
+    paths |= git_paths(root, "ls-files", "-z", "--others", "--exclude-standard")
+    if base is None:
+        default_ref = "refs/remotes/origin/main"
+        if git(root, "for-each-ref", "--format=%(refname)", default_ref).strip() == default_ref:
+            base = default_ref
+    if base is not None:
+        branch_point = git(root, "merge-base", "--", base, "HEAD").strip()
+        paths |= git_paths(root, *diff, branch_point, "HEAD", "--")
+    return paths
+
+
+def component(path):
+    posix = path.as_posix()
+    parent = path.parts[0]
+    if parent in APP_DIRS or posix in APP_ROOT_FILES:
+        return "app"
+    if parent in {".github", "scripts"}:
+        return parent
+    return "repository"
+
+
+def select_components(changed, available):
+    if any(
+        path.as_posix() in {".gitignore", ".tool-versions", "scripts/verify", ".github/workflows/lint.yml"}
+        or path.is_relative_to("scripts/tests")
+        for path in changed
+    ):
+        return available
+
+    return {component(path) for path in changed}
+
+
+def check_kind(path):
+    if path.suffix in {".yaml", ".yml"}:
+        return "yaml"
+    if path.suffix in SHELL_SUFFIXES or path.as_posix() in EXTENSIONLESS_SHELL_FILES:
+        return "shell"
+    return None
+
+
+def safe_file(root, path):
+    for part in path.parts:
+        name = part.lower()
+        if name in ENV_SAFE_NAMES:
+            continue
+        if name in PRIVATE_NAMES or name == ".env" or name.startswith(".env."):
+            return False
+        if name.endswith(".env") or PRIVATE_PATTERN.search(name):
+            return False
+    candidate = root / path
+    try:
+        # Skip links, including a file reached through a linked directory.
+        return candidate.resolve(strict=True) == candidate and candidate.is_file()
+    except (OSError, RuntimeError):
+        return False
+
+
+def check_yaml(root, paths):
+    if not paths:
+        return
+    try:
+        import yaml
+    except ImportError:
+        yield BLOCKED, "yaml: PyYAML is required"
+        return
+    merge_key = object()
+
+    class UniqueKeysLoader(yaml.SafeLoader):
+        def __init__(self, stream):
+            super().__init__(stream)
+            self.checked_nodes = set()
+
+        def flatten_mapping(self, node):
+            # Validate explicit keys before PyYAML expands any merge keys.
+            if node not in self.checked_nodes:
+                self.checked_nodes.add(node)
+                keys = set()
+                for key_node, _ in node.value:
+                    if key_node.tag == "tag:yaml.org,2002:merge":
+                        key = merge_key
+                    else:
+                        key = self.construct_object(key_node)
+                    try:
+                        if key in keys:
+                            raise yaml.constructor.ConstructorError(
+                                problem="duplicate key", problem_mark=key_node.start_mark,
+                            )
+                        keys.add(key)
+                    except TypeError as exc:
+                        raise yaml.constructor.ConstructorError(
+                            problem="unhashable key", problem_mark=key_node.start_mark,
+                        ) from exc
+            super().flatten_mapping(node)
+
+    for path in paths:
+        label = f"yaml {path.as_posix()!r}"
+        try:
+            with (root / path).open(encoding="utf-8") as stream:
+                for _ in yaml.load_all(stream, Loader=UniqueKeysLoader):
+                    pass
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            location = f":{mark.line + 1}:{mark.column + 1}" if mark else ""
+            yield FAILED, f"{label}{location}: {getattr(exc, 'problem', None) or 'invalid YAML'}"
+        except (OSError, UnicodeError) as exc:
+            yield FAILED, f"{label}: {exc}"
+        else:
+            yield PASSED, label
+
+
+def shell_interpreter(path):
+    with path.open("rb") as script:
+        first_line = script.readline(1024)
+    if first_line.startswith(b"#!"):
+        words = os.fsdecode(first_line[2:]).split()
+        if words:
+            executable = Path(words[0]).name
+            if executable == "env":
+                return next((word for word in words[1:] if not word.startswith("-")), "")
+            return executable
+    return SHELL_SUFFIXES.get(path.suffix, "sh")
+
+
+def check_shell(root, paths):
+    shellcheck = shutil.which("shellcheck")
+    syntax_env = os.environ.copy()
+    syntax_env.pop("BASH_ENV", None)
+    syntax_env.pop("ENV", None)
+    missing_shellcheck = False
+    for path in paths:
+        label = f"shell {path.as_posix()!r}"
+        script = root / path
+        try:
+            shell = shell_interpreter(script)
+        except OSError as exc:
+            yield FAILED, f"{label}: {exc}"
+            continue
+        if shell not in SHELLCHECK_DIALECTS | {"zsh"}:
+            yield BLOCKED, f"{label}: unsupported shell interpreter {shell!r}"
+            continue
+        executable = shutil.which(shell)
+        if not executable:
+            yield BLOCKED, f"{label}: {shell} is required"
+            continue
+        flags = ["-f", "-n"] if shell == "zsh" else ["-n"]
+        if subprocess.run([executable, *flags, script], cwd=root, env=syntax_env).returncode:
+            yield FAILED, f"{label}: syntax check"
+            continue
+        if shell not in SHELLCHECK_DIALECTS:
+            yield PASSED, f"{label}: syntax check"
+            continue
+        if not shellcheck:
+            missing_shellcheck = True
+            yield PASSED, f"{label}: syntax check"
+            continue
+        command = [shellcheck, "--norc", "--severity=error", f"--shell={shell}", script]
+        if subprocess.run(command, cwd=root).returncode:
+            yield FAILED, f"{label}: ShellCheck"
+        else:
+            yield PASSED, f"{label}: syntax and ShellCheck"
+    if missing_shellcheck:
+        yield BLOCKED, "shell: ShellCheck is required"
+
+
+def tool_versions_node(root, directory):
+    # The nearest .tool-versions within the repository wins.
+    current = directory.resolve()
+    root_resolved = root.resolve()
+    while True:
+        candidate = current / ".tool-versions"
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except OSError:
+            text = None
+        if text is not None:
+            for line in text.splitlines():
+                words = line.split()
+                if words[:1] == ["nodejs"] and words[1:]:
+                    relative = candidate.relative_to(root_resolved)
+                    return words[1], relative.as_posix()
+        if current == root_resolved or current.parent == current:
+            break
+        current = current.parent
+    return None, None
+
+
+def node_major(version):
+    match = re.match(r"v?(\d+)", version or "")
+    return match.group(1) if match else None
+
+
+def check_yarn(root, name, package, env):
+    label = f"yarn {name}"
+    directory = (root / package["dir"]).resolve()
+    path_env = env.get("PATH")
+    if not shutil.which("yarn", path=path_env):
+        yield BLOCKED, f"{label}: yarn is required"
+        return
+    if not shutil.which("node", path=path_env):
+        yield BLOCKED, f"{label}: node is required"
+        return
+
+    expected, source = tool_versions_node(root, directory)
+    probe = subprocess.run(["node", "--version"], cwd=directory, capture_output=True, env=env)
+    actual = os.fsdecode(probe.stdout).strip()
+    if probe.returncode or not actual:
+        yield BLOCKED, f"{label}: node --version failed"
+        return
+    if expected and node_major(actual) != node_major(expected):
+        yield BLOCKED, f"{label}: Node.js {expected} is required ({source}), found {actual}"
+        return
+
+    lockfile = directory / "yarn.lock"
+    if not lockfile.is_file():
+        yield FAILED, f"{label}: yarn.lock is missing"
+        return
+    install_env = env.copy()
+    install_env["HUSKY"] = "0"
+    install = subprocess.run(
+        ["yarn", "install", "--frozen-lockfile", "--silent"], cwd=directory, env=install_env
+    )
+    if install.returncode:
+        yield FAILED, f"{label}: yarn install --frozen-lockfile"
+        return
+
+    try:
+        manifest = json.loads((directory / "package.json").read_text(encoding="utf-8"))
+        declared = set(manifest.get("scripts", {}))
+    except (OSError, ValueError) as exc:
+        yield FAILED, f"{label}: package.json: {exc}"
+        return
+
+    yield PASSED, f"{label}: install (Node.js {actual})"
+    for script in package["scripts"]:
+        step = f"{label} {script!r}"
+        if script not in declared:
+            yield FAILED, f"{step}: script is not declared in package.json"
+            continue
+        result = subprocess.run(["yarn", "run", script], cwd=directory, env=env)
+        yield (PASSED if result.returncode == 0 else FAILED), step
+
+
+CHECKERS = {"yarn": check_yarn}
+
+
+def planned_component_checks(selected):
+    """Component check labels that a run would attempt, in run order."""
+    planned = []
+    for name in sorted(selected):
+        package = PACKAGES.get(name)
+        if not package:
+            continue
+        kind = package["kind"]
+        if kind == "yarn":
+            planned.append(f"yarn {name}: install (Node.js from .tool-versions)")
+            planned.extend(f"yarn {name} {script!r}" for script in package["scripts"])
+    return planned
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--all", action="store_true", help="check all eligible repository files")
+    mode.add_argument("--base", metavar="REF", help="compare branch changes from this ref")
+    parser.add_argument("--list", action="store_true", help="list checks without running them")
+    parser.add_argument(
+        "--component",
+        action="append",
+        metavar="NAME",
+        help="limit component checks to this package (repeatable); file checks are unaffected",
+    )
+    parser.add_argument(
+        "--check", choices=("shell", "yaml", "yarn"), help="run only this check"
+    )
+    args = parser.parse_args()
+
+    try:
+        root = Path(git(None, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+        paths = repo_paths(root)
+        available = {component(path) for path in paths}
+        selected = available if args.all else select_components(changed_paths(root, args.base), available)
+    except (OSError, ValueError) as exc:
+        print(f"BLOCKED git: {exc}")
+        return BLOCKED
+
+    # --component limits component checks only; file selection is unaffected.
+    if args.component:
+        unknown = sorted(set(args.component) - set(PACKAGES))
+        if unknown:
+            print(f"BLOCKED components: unknown component checks: {', '.join(unknown)}")
+            return BLOCKED
+    component_scope = set(args.component) if args.component else None
+
+    checks = {"shell": [], "yaml": []}
+    for path in sorted(paths):
+        kind = check_kind(path)
+        if kind and (args.check is None or args.check == kind):
+            if component(path) not in selected or not safe_file(root, path):
+                continue
+            checks[kind].append(path)
+
+    component_selected = {
+        name for name in selected
+        if name in PACKAGES and (component_scope is None or name in component_scope)
+    }
+    print(f"Components: {', '.join(sorted(selected)) or '(none)'}", flush=True)
+    planned_packages = component_selected if args.check is None else {
+        name for name in component_selected
+        if PACKAGES[name]["kind"] == args.check
+    }
+    if args.list:
+        for kind, entries in checks.items():
+            for path in entries:
+                print(f"{kind} {path.as_posix()!r}")
+        for label in planned_component_checks(planned_packages):
+            print(f"planned {label}")
+        return PASSED
+    if not any(checks.values()) and not planned_component_checks(planned_packages):
+        print("No eligible files or component checks to check.")
+        return PASSED
+
+    env = os.environ.copy()
+    env["CI"] = "true"
+    statuses = set()
+    for checker, kind in ((check_shell, "shell"), (check_yaml, "yaml")):
+        if args.check not in (None, kind):
+            continue
+        for status, detail in checker(root, checks[kind]):
+            statuses.add(status)
+            print(f"{LABELS[status]} {detail}", flush=True)
+
+    for name in sorted(planned_packages):
+        package = PACKAGES[name]
+        checker = CHECKERS[package["kind"]]
+        for status, detail in checker(root, name, package, env):
+            statuses.add(status)
+            print(f"{LABELS[status]} {detail}", flush=True)
+
+    if FAILED in statuses:
+        return FAILED
+    if BLOCKED in statuses:
+        return BLOCKED
+    return PASSED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

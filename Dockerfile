@@ -7,6 +7,7 @@ WORKDIR /app
 
 # 1. Install dependencies
 FROM base AS deps
+ENV HUSKY=0
 COPY package.json yarn.lock .tool-versions* ./
 RUN yarn install --frozen-lockfile
 

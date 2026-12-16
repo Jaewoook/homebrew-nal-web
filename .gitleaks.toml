@@ -1,0 +1,14 @@
+title = "homebrew-nal-web gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow documented deterministic test session secret in automated tests"
+condition = "AND"
+paths = [
+  '''^tests/''',
+]
+regexes = [
+  '''^test-secret-key-32-chars-long-12345$''',
+]
