@@ -101,6 +101,7 @@ flowchart TD
 
 - [Node.js](https://nodejs.org/) v22+
 - [Yarn](https://classic.yarnpkg.com/) v1.22+
+- [Gitleaks](https://github.com/gitleaks/gitleaks) v8+ (required for local Git commits via the Husky `pre-commit` hook; e.g., `brew install gitleaks`)
 - (Optional) [Docker](https://www.docker.com/) & Docker Compose
 
 ### Local Development
@@ -309,7 +310,8 @@ We welcome community contributions! Please review our issue and pull request tem
 ### Pull Request Guidelines
 1. Ensure all unit and integration tests pass: `yarn test`.
 2. Ensure the standalone Next.js build succeeds: `yarn build`.
-3. Commits must be GPG signed (`git commit -S`).
+3. Install `gitleaks` locally so the Husky `pre-commit` hook can scan staged changes before committing (also enforced by the `Secret Scan` CI job).
+4. Commits must follow Conventional Commits (`type(scope): subject`) and be GPG signed (`git commit -S`).
 
 ---
 
