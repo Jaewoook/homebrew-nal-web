@@ -6,6 +6,7 @@ import { initDatabase } from '@/lib/dispatch-store';
 import { resetRateLimiter } from '@/lib/rate-limiter';
 import { createSignedSessionCookie } from '@/lib/auth';
 import { clearWorkflowRunsCache } from '@/lib/github-client';
+import { setCatalogCacheForTesting } from '@/lib/formula-service';
 
 describe('Builds and Formulas API Routes', () => {
   let authCookie: string;
@@ -18,6 +19,7 @@ describe('Builds and Formulas API Routes', () => {
     await initDatabase(':memory:');
     resetRateLimiter();
     clearWorkflowRunsCache();
+    setCatalogCacheForTesting(null as any, 0);
     vi.restoreAllMocks();
   });
 
@@ -157,6 +159,30 @@ describe('Builds and Formulas API Routes', () => {
   });
 
   it('GET /api/formulas returns catalog of formulas', async () => {
+    const mockReleases = [
+      {
+        tag_name: 'ffmpeg.9.0.2_1',
+        name: 'ffmpeg 9.0.2_1',
+        html_url: 'https://github.com/Jaewoook/homebrew-nal/releases/tag/ffmpeg.9.0.2_1',
+        published_at: '2026-10-14T16:41:32Z',
+        assets: [
+          {
+            name: 'ffmpeg-9.0.2_1.sequoia.bottle.1.tar.gz',
+            size: 22173600,
+            browser_download_url:
+              'https://github.com/Jaewoook/homebrew-nal/releases/download/ffmpeg.9.0.2_1/ffmpeg-9.0.2_1.sequoia.bottle.1.tar.gz',
+          },
+        ],
+      },
+    ];
+
+    vi.spyOn(global, 'fetch').mockImplementation(async (url: any) => {
+      if (String(url).includes('/releases')) {
+        return { ok: true, json: async () => mockReleases } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
     const req = new Request('http://localhost:3000/api/formulas');
     const res = await formulasHandler(req);
     expect(res.status).toBe(200);
@@ -168,14 +194,41 @@ describe('Builds and Formulas API Routes', () => {
     expect(ffmpeg).toBeDefined();
     expect(ffmpeg.releaseTag).toBe('ffmpeg.9.0.2_1');
     expect(ffmpeg.bottleUrl).toContain('ffmpeg-9.0.2_1');
-  }, 15000);
+  });
 
   it('GET /api/builds returns list of active and recent runs', async () => {
+    vi.spyOn(global, 'fetch').mockImplementation(async (url: any) => {
+      if (String(url).includes('/actions/runs')) {
+        return {
+          ok: true,
+          json: async () => ({
+            workflow_runs: [
+              {
+                id: 1001,
+                name: 'Build Bottle',
+                display_title: 'Build ffmpeg bottle',
+                status: 'completed',
+                conclusion: 'success',
+                event: 'push',
+                created_at: '2026-10-21T00:00:00Z',
+                updated_at: '2026-10-21T00:05:00Z',
+                html_url: 'https://github.com/Jaewoook/homebrew-nal/actions/runs/1001',
+                triggering_actor: { login: 'Jaewoook' },
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
     const res = await buildsHandler();
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.runs).toBeDefined();
     expect(Array.isArray(data.runs)).toBe(true);
+    expect(data.runs).toHaveLength(1);
+    expect(data.runs[0].id).toBe(1001);
   });
 
   it('GET /api/builds returns 502 with error message when GitHub API fails', async () => {
